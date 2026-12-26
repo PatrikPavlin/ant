@@ -527,7 +527,17 @@ func (t *Table[T]) Upsert(ctx context.Context, e *T, conflict *Conflict) (bool, 
 			return n.afterInsert(ctx)
 		},
 		func(ctx context.Context) {
-			if !t.state.settings.tracking || model.Key() == nil {
+			if !t.state.settings.tracking {
+				// As Insert does: without an entry, hand the restore to the
+				// transaction so a rollback takes back the key and stamps.
+				if restore := u.undoing(n); restore != nil {
+					t.state.recordRestore(ctx, func() { restore(n.entity) })
+				}
+
+				return
+			}
+
+			if model.Key() == nil {
 				return
 			}
 
@@ -1058,12 +1068,67 @@ func (t *Table[T]) InsertMany(
 		}
 	}
 
-	// One node serves every row: nothing here reads what stamp notes on it.
-	stamper, stamped := newUnit(t.state), node{model: model}
+	// Only an outer transaction that ant can settle needs an undo step. A
+	// standalone InsertMany opens its own transaction and its failure cleanup
+	// below already resets the values; keeping this off the common path avoids
+	// per-row allocation on the bulk insert benchmark.
+	stamper := newUnit(t.state)
+	visibleTx := t.state.txOf(ctx)
+	recordUndo := visibleTx != nil && visibleTx.sees()
+
+	stamped := node{model: model}
+
+	// One flat slice holds every row's filled values; the transaction gets one
+	// closure that restores them all.
+	var undo []bulkInsertUndo
+
+	if recordUndo {
+		undo = make([]bulkInsertUndo, 0, len(entities))
+	}
 
 	for _, e := range entities {
-		stamped.entity, stamped.stamped = unsafe.Pointer(e), stamped.stamped[:0]
+		ptr := unsafe.Pointer(e)
+
+		stamped.entity, stamped.stamped = ptr, stamped.stamped[:0]
 		stamper.stamp(&stamped)
+
+		if !recordUndo {
+			continue
+		}
+
+		for _, field := range stamped.stamped {
+			undo = append(undo, bulkInsertUndo{
+				entity: ptr,
+				field:  field,
+				old:    reflect.Zero(field.Type),
+			})
+		}
+
+		// Conflict rows are not read back, so only the stamp values changed on
+		// their structs before the write.
+		if o.conflict == nil {
+			for _, field := range databaseFills(model, ptr) {
+				// Stamped fields were appended above; databaseFills only overlaps
+				// them for a read-only field the stamp also sets.
+				if slices.Contains(stamped.stamped, field) {
+					continue
+				}
+
+				// databaseFills picks zero fields; only a non-zero read-only value
+				// needs its old copy kept.
+				old := reflect.Zero(field.Type)
+
+				if current := field.Value(ptr); !current.IsZero() {
+					old = copyOf(field, ptr)
+				}
+
+				undo = append(undo, bulkInsertUndo{
+					entity: ptr,
+					field:  field,
+					old:    old,
+				})
+			}
+		}
 	}
 
 	var (
@@ -1147,6 +1212,23 @@ func (t *Table[T]) InsertMany(
 			}
 		}
 
+		for i := range undo {
+			undo[i].filled = copyOf(undo[i].field, undo[i].entity)
+		}
+
+		if len(undo) > 0 {
+			t.state.recordRestore(ctx, func() {
+				for i := range undo {
+					item := &undo[i]
+
+					current := item.field.Value(item.entity)
+					if reflect.DeepEqual(current.Interface(), item.filled.Interface()) {
+						item.field.Value(item.entity).Set(item.old)
+					}
+				}
+			})
+		}
+
 		return nil
 	})
 	if err != nil {
@@ -1173,6 +1255,16 @@ func (t *Table[T]) InsertMany(
 type filledRows[T any] struct {
 	fields []*meta.Field
 	rows   []*T
+}
+
+// bulkInsertUndo is a value InsertMany filled on one row. old is its value
+// before the write and filled the value read back after it. The restore leaves
+// the field alone when the application changed it after the insert.
+type bulkInsertUndo struct {
+	entity unsafe.Pointer
+	field  *meta.Field
+	old    reflect.Value
+	filled reflect.Value
 }
 
 // databaseFills lists the fields the database fills in the row at entity, which
