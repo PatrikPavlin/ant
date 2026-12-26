@@ -1,5 +1,5 @@
 ---
-id: 300
+id: 305
 title: "Recursive keeps a relation's own conditions"
 area: queries
 status: active
@@ -11,7 +11,7 @@ code: [query.go]
 tests: [tests/conformance/querying/cte_test.go]
 ---
 
-# 300. Recursive keeps a relation's own conditions
+# 305. Recursive keeps a relation's own conditions
 
 **In short:** each step of `Recursive` and `RecursiveOne` applies the relation's `Where` conditions and its `Morph` type. A relation through a join table, or with `Latest` or `Oldest`, is `ErrNotImplemented`.
 
